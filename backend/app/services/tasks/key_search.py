@@ -112,6 +112,202 @@ def _extract_article_points(ocr_items, shot_path, region):
     return points
 
 
+def custom_article_loop(date_start="", date_end="", biz="",
+                         capture_4metrics=False, capture_read=False,
+                         save_formats=None, save_dir="",
+                         max_comments=None, max_level1=None, max_level2=0):
+    """自定义公众号关键词文章页循环(自定义公众号分支专用, 不靠OCR识别点位)
+    前提: 自定义公众号关键词查询模式下, load_custom_article_page 成功之后调用。
+    流程:
+      1. 排序选择模式(待优化点, 见docs): 目前写死点击点位46(最新)
+      2. 页面稳定检测: 点位47/48 区域, 30次机会连续10次相同
+      3. while 循环(不 OCR):
+         - 每轮先稳定检测(30/10) -> 截图 md5
+         - 连续3次截图相同 -> 判定无更多文章, 退出
+         - 截图与上次相同(第2次起) -> 本轮不处理文章点击, 反向回滚一半再滚(与普通一致)
+         - 正常: 按文章卡片高度(scrolls id11) 分格点击:
+           x=点位47.x, y=区域顶 + i*高度 + 半高
+           点击后接入 article_data_collect(collect_type=1, 同普通分支)
+         - 向下滚动(滚动距离设置 id11) + 鼠标移点位18
+    入参: 与 gzh_query_page_article_loop 一致(后面还要扩展)
+    返回: (成功?, 说明文本)
+    """
+    from ...core.robot import stop_requested
+    logs = []
+
+    def echo(msg):
+        logs.append(msg)
+        log.info(msg)
+
+    p47 = _read_point(47)
+    p48 = _read_point(48)
+    if not p47 or not p48:
+        logs.append("缺少点位47/48")
+        return False, "; ".join(logs)
+    x1, y1 = p47
+    x2, y2 = p48
+    # 文章卡片高度 = scrolls id11(点击分格用)
+    try:
+        conn = get_conn()
+        try:
+            row = conn.execute("SELECT distance FROM scrolls WHERE id=11").fetchone()
+        finally:
+            conn.close()
+        card_h = int(float(row["distance"])) if row and row["distance"] else 0
+    except Exception:
+        card_h = 0
+    if card_h <= 0:
+        logs.append("缺少滚动设置id11(自定义文章卡片高度)")
+        return False, "; ".join(logs)
+    # 循环滚动距离 = scrolls id12(自动获取: |48.y-47.y|*95%)
+    try:
+        conn = get_conn()
+        try:
+            row = conn.execute("SELECT distance, direction FROM scrolls WHERE id=12").fetchone()
+        finally:
+            conn.close()
+        s_dist = int(float(row["distance"])) if row and row["distance"] else 0
+        s_dir = row["direction"] if row and row["direction"] else "down"
+    except Exception:
+        s_dist, s_dir = 0, "down"
+    if s_dist <= 0:
+        logs.append("缺少滚动设置id12(自定义文章列表滚动距离)")
+        return False, "; ".join(logs)
+    # 0) 进入文章页后稳定检测(排序前): 窗口上半部分, 60次/连续20次
+    #    (确保点45后页面已完整加载, 避免点46(排序按钮)时页面未就绪误点成文章)
+    appex = pc.find_windows(exe=WECHAT_APPEX, visible_only=True)
+    if not appex:
+        logs.append("未找到搜一搜窗口(WeChatAppEx)")
+        return False, "; ".join(logs)
+    import ctypes
+    _r = ctypes.wintypes.RECT()
+    pc._u32().GetWindowRect(appex[0][0], ctypes.byref(_r))
+    ok0, info0 = wait_page_stable(_r.left, _r.top, _r.right,
+                                  _r.top + (_r.bottom - _r.top) // 2,
+                                  same_need=20, timeout=60, interval=0.1)
+    echo(f"进入文章页稳定检测: {'稳定' if ok0 else '未稳定'} | {info0}")
+    if not ok0:
+        logs.append("进入文章页60次内未达20次连续稳定")
+        return False, "; ".join(logs)
+    # 1) 排序选择模式(待优化点; 目前写死'最新')
+    p46 = _read_point(46)
+    if not p46:
+        logs.append("缺少点位46(自定义排序按钮)")
+        return False, "; ".join(logs)
+    pc.mouse_click(p46[0], p46[1])
+    _time.sleep(0.8)
+    echo(f"排序已选择: 点击点位46({p46[0]},{p46[1]})(最新)")
+    # 2) 排序后稳定检测(30次/连续10次)
+    ok, info = wait_page_stable(x1, y1, x2, y2, same_need=10, timeout=30, interval=0.1)
+    echo(f"排序后稳定检测: {'稳定' if ok else '未稳定'} | {info}")
+    if not ok:
+        return False, "; ".join(logs)
+    # 3) while 循环(不 OCR: 卡片高度点击 + 截图相同判定)
+    prev_hash = None
+    same_shot = 0
+    loop_n = 0
+    while True:
+        loop_n += 1
+        if stop_requested():
+            echo(f"第{loop_n}轮收到停止信号, 退出循环")
+            break
+        ok, info = wait_page_stable(x1, y1, x2, y2, same_need=10, timeout=30, interval=0.1)
+        echo(f"第{loop_n}轮稳定检测: {'稳定' if ok else '未稳定'} | {info}")
+        if not ok:
+            echo(f"第{loop_n}轮稳定检测未达成(30/10): {info}")
+            return False, "; ".join(logs)
+        shot_path, _b64 = pc.screenshot(x1, y1, x2, y2, img_format="png")
+        if not shot_path:
+            echo(f"第{loop_n}轮截图失败")
+            return False, "; ".join(logs)
+        try:
+            with open(shot_path, "rb") as _f:
+                cur_hash = hashlib.md5(_f.read()).hexdigest()
+        except Exception:
+            cur_hash = None
+        same_shot = (same_shot + 1) if (prev_hash is not None and cur_hash == prev_hash) else 1
+        prev_hash = cur_hash
+        if same_shot >= 3:
+            echo(f"第{loop_n}轮: 连续3次截图相同, 判定无更多文章, 停止")
+            return True, "无更多文章"
+        # 正常轮(非相同截图): 按卡片高度分格点击文章
+        if same_shot < 2:
+            n_cards = max(1, int((y2 - y1 - 30) / card_h))
+            for i in range(n_cards):
+                cy = y1 + card_h * i + card_h // 2
+                if cy > y2 - 10:
+                    break
+                echo(f"  点击卡片[{i + 1}] @({p47[0]},{cy})")
+                pc.mouse_click(p47[0], cy)
+                _time.sleep(0.3)
+                ok_c, text_c = article_data_collect(
+                    collect_type=1, capture_4metrics=capture_4metrics,
+                    capture_read=capture_read, save_formats=save_formats,
+                    save_dir=save_dir, biz=biz,
+                    list_reads=None, list_likes=None,
+                    max_comments=max_comments, max_level1=max_level1,
+                    max_level2=max_level2)
+                echo(f"  卡片[{i + 1}]数据采集: {'成功' if ok_c else '失败'} | {text_c}")
+                _time.sleep(0.5)
+        else:
+            echo(f"第{loop_n}轮截图与上次相同, 跳过本轮文章点击")
+        # 滚动: 第2次起相同先反向回滚一半, 再向下滚动(与普通一致); 距离用滚动设置 id12
+        if same_shot >= 2 and s_dist > 0:
+            back_dir = "up" if s_dir == "down" else "down"
+            back_dist = max(1, int(s_dist / 2))
+            pc.scroll(p47[0], p47[1], back_dist, direction=back_dir)
+            echo(f"第{loop_n}轮: 截图第{same_shot}次相同, 先向{back_dir}回滚 {back_dist}px 再继续")
+        if s_dist > 0:
+            pc.scroll(p47[0], p47[1], s_dist, direction=s_dir)
+            echo(f"第{loop_n}轮末尾: 在点位47({p47[0]},{p47[1]})向{s_dir}滚动 {s_dist}px")
+        else:
+            echo("滚动设置12无效, 跳过滚动")
+        p18 = _read_point(18)
+        if p18:
+            pc._u32().SetCursorPos(p18[0], p18[1])
+            echo(f"第{loop_n}轮滚动后鼠标已移到点位18")
+        _time.sleep(0.1)
+    return True, "; ".join(logs)
+
+
+def load_custom_article_page():
+    """加载自定义关键词文章页(自定义公众号分支专用)
+    前提(文字记录, 本函数内部不做判定): 必须在【自定义公众号关键词查询模式】下使用,
+    即已通过 search_query(关键词) 成功(搜一搜已输入关键词并回车), 本函数在其之后调用。
+    步骤:
+      1) 页面稳定检测: 检测范围 = 搜一搜窗口的上半部分
+         (基于搜一搜窗口坐标, 不基于屏幕; x=窗口全宽, y=窗口顶~窗口高一半)
+         60 次机会, 连续 20 次截图相同即判稳定
+      2) 稳定后点击点位45(自定义公众号关键词查询页面文章按钮)
+    返回: (成功?, 说明文本)
+    """
+    logs = []
+    appex = pc.find_windows(exe=WECHAT_APPEX, visible_only=True)
+    if not appex:
+        logs.append("未找到搜一搜窗口(WeChatAppEx)")
+        return False, "; ".join(logs)
+    import ctypes
+    r = ctypes.wintypes.RECT()
+    pc._u32().GetWindowRect(appex[0][0], ctypes.byref(r))
+    win_x1, win_y1 = r.left, r.top
+    win_half_y = r.top + (r.bottom - r.top) // 2      # 窗口上半部分底线
+    win_x2, win_y2 = r.right, win_half_y
+    ok, info = wait_page_stable(win_x1, win_y1, win_x2, win_y2,
+                                same_need=20, timeout=60, interval=0.1)
+    logs.append(f"自定义关键词文章页稳定检测: {'稳定' if ok else '未稳定'} | {info}")
+    if not ok:
+        logs.append("自定义关键词文章页60次内未达20次连续稳定")
+        return False, "; ".join(logs)
+    p45 = _read_point(45)
+    if not p45:
+        logs.append("缺少点位45(自定义公众号关键词查询页面文章按钮)")
+        return False, "; ".join(logs)
+    pc.mouse_click(p45[0], p45[1])
+    logs.append(f"已点击点位45({p45[0]},{p45[1]}), 等待文章列表加载")
+    log.info("[kw-custom] 自定义关键词文章页已加载: %s", "; ".join(logs[-2:]))
+    return True, "; ".join(logs)
+
+
 def gzh_query_page_article_loop(date_start="", date_end="", biz="",
                                 capture_4metrics=False, capture_read=False,
                                 save_formats=None, save_dir="",

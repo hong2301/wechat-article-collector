@@ -50,6 +50,11 @@ def _do_collect(pipe, payload):
 
     robot_mod.bind_tasks_echo(_log_hook(pipe))   # tasks 内部 tasks_echo 也进管道
     try:
+        # 0) 统一判定: 公众号链接为空 -> 任务直接显示完成, 不执行采集(自定义公众号等场景)
+        if not (payload.get("link") or "").strip():
+            emit("[采集参数] 公众号链接为空, 任务完成(跳过采集)")
+            _send(pipe, "done", ok=True, reason="公众号链接为空, 已完成(跳过)")
+            return 0
         # 1) 微信窗口初始化(带窗口分离参数)
         ok, text = tasks_service.init_wechat_window()
         emit(f"[微信窗口初始化] {'成功' if ok else '失败'} | {text}")
@@ -74,27 +79,51 @@ def _do_collect(pipe, payload):
         if not ok:
             _send(pipe, "done", ok=False, reason="搜一搜查询失败")
             return 1
-        # 5) 关键词分支
+        # 5) 关键词分支(biz 含 zdy = 自定义公众号: 链接即关键词, 搜一搜直接查询)
         _kw = (payload.get("keyword") or "").strip()
         if _kw:
-            emit(f"[关键词查询] 分支启动 (关键词={_kw!r})")
-            ok, text = tasks_service.gzh_query_page_init(keyword=_kw)
-            emit(f"[公众号查询页初始化] {'成功' if ok else '失败'} | {text}")
-            if not ok:
-                _send(pipe, "done", ok=False, reason="公众号查询页初始化失败")
-                return 1
-            ok2, text2 = tasks_service.gzh_query_page_article_loop(
-                date_start=payload.get("date_start") or "",
-                date_end=payload.get("date_end") or "",
-                biz=payload.get("biz") or "",
-                capture_4metrics=bool(payload.get("capture_4metrics")),
-                capture_read=bool(payload.get("capture_read")),
-                save_formats=payload.get("save_formats") or [],
-                save_dir=payload.get("save_dir") or "",
-                max_comments=payload.get("max_comments"),
-                max_level1=payload.get("max_level1"),
-                max_level2=payload.get("max_level2") or 0)
-            emit(f"[公众号查询页文章列表循环] 结束 | {text2}")
+            _biz = (payload.get("biz") or "")
+            _custom = "zdy" in (_biz or "")
+            emit(f"[关键词查询] 分支启动 (关键词={_kw!r}, 自定义公众号={_custom})")
+            if _custom:
+                # 自定义公众号: link 已=关键词(前端处理), 搜一搜查询后加载自定义关键词文章页(点45)
+                ok, text = tasks_service.load_custom_article_page()
+                emit(f"[加载自定义关键词文章页] {'成功' if ok else '失败'} | {text}")
+                if not ok:
+                    _send(pipe, "done", ok=False, reason="加载自定义关键词文章页失败")
+                    return 1
+            else:
+                ok, text = tasks_service.gzh_query_page_init(keyword=_kw)
+                emit(f"[公众号查询页初始化] {'成功' if ok else '失败'} | {text}")
+                if not ok:
+                    _send(pipe, "done", ok=False, reason="公众号查询页初始化失败")
+                    return 1
+            if _custom:
+                ok2, text2 = tasks_service.custom_article_loop(
+                    date_start=payload.get("date_start") or "",
+                    date_end=payload.get("date_end") or "",
+                    biz=payload.get("biz") or "",
+                    capture_4metrics=bool(payload.get("capture_4metrics")),
+                    capture_read=bool(payload.get("capture_read")),
+                    save_formats=payload.get("save_formats") or [],
+                    save_dir=payload.get("save_dir") or "",
+                    max_comments=payload.get("max_comments"),
+                    max_level1=payload.get("max_level1"),
+                    max_level2=payload.get("max_level2") or 0)
+                emit(f"[自定义关键词文章页循环] 结束 | {text2}")
+            else:
+                ok2, text2 = tasks_service.gzh_query_page_article_loop(
+                    date_start=payload.get("date_start") or "",
+                    date_end=payload.get("date_end") or "",
+                    biz=payload.get("biz") or "",
+                    capture_4metrics=bool(payload.get("capture_4metrics")),
+                    capture_read=bool(payload.get("capture_read")),
+                    save_formats=payload.get("save_formats") or [],
+                    save_dir=payload.get("save_dir") or "",
+                    max_comments=payload.get("max_comments"),
+                    max_level1=payload.get("max_level1"),
+                    max_level2=payload.get("max_level2") or 0)
+                emit(f"[公众号查询页文章列表循环] 结束 | {text2}")
             tasks_service.wait_bg_done()   # 正常结束前等异步任务全部完成
             _send(pipe, "done", ok=_normal_end(ok2, text2), reason=text2 or "关键词查询流程结束")
             return 0 if _normal_end(ok2, text2) else 1

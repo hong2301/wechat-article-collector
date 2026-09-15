@@ -430,7 +430,8 @@ export default function Home() {
     setCollectDone(false);
     setQueueIdx(idx);
     setCollectTask(task);
-    const link = `https://mp.weixin.qq.com/mp/profile_ext?action=home&__biz=${encodeURIComponent(task.biz || "")}`;
+    const isZdy = (task.biz || "").includes("zdy");   // 自定义公众号: 链接即关键词
+    const link = isZdy ? keywordQuery.trim() : `https://mp.weixin.qq.com/mp/profile_ext?action=home&__biz=${encodeURIComponent(task.biz || "")}`;
     if (idx === 0) {
       setCollectStartTime(new Date().toLocaleTimeString("zh-CN", { hour12: false }));
       collectStartTsRef.current = Date.now();
@@ -458,7 +459,7 @@ export default function Home() {
       max_comments: captureComments ? maxComments : 0,
       max_level1: captureComments ? maxLevel1 : 0,
       max_level2: captureComments ? maxLevel2 : 0,
-      capture_keyword: captureKeyword,
+      capture_keyword: isZdy ? true : captureKeyword,   // 自定义公众号强制关键词模式
       keyword: keywordQuery.trim(),
     };
 
