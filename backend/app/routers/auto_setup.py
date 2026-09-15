@@ -111,6 +111,8 @@ def auto_setup_scroll(sid: int):
         "文章列表滚动": (15, 16),
         "评论区滚动": (35, 36),
         "公众号查询文章列表滚动距离": (43, 44),
+        "自定义文章列表滚动距离": (47, 48),
+        "自定义关键词文章页滚动距离": (47, 48),
     }.get(row["name"])
     if not pair:
         return {"ok": False, "name": row["name"], "error": f"未配置点位对应: {row['name']}"}
