@@ -7,6 +7,7 @@
   - 退出码: 0=正常完成 1=内部失败 2=被终止
 
 kind: collect(公众号/关键词采集) / update(单篇更新, 含评论采集=其它开关全关只开评论参数)
+      / instant(即刻采集: 跳过窗口初始化与搜一搜查询, 直接跑当前文章列表循环)
 """
 import multiprocessing
 import sys
@@ -193,6 +194,40 @@ def _do_update(pipe, payload):
         return 1
 
 
+def _do_instant(pipe, payload):
+    """即刻采集编排: 跳过微信/采集器/搜一搜窗口初始化与搜一搜查询,
+    直接在当前已就位的文章列表页跑 article_list_wait_stable 循环(死循环, 停止=整体强杀)"""
+    from .services import tasks as tasks_service
+    from .core import robot as robot_mod
+
+    def emit(msg):
+        _send(pipe, "log", msg=msg)
+
+    robot_mod.bind_tasks_echo(_log_hook(pipe))
+    try:
+        emit("即刻采集: 跳过窗口初始化/搜一搜查询, 直接进入文章列表识别循环")
+        ok, text = tasks_service.article_list_wait_stable(
+            date_start=payload.get("date_start") or "",
+            date_end=payload.get("date_end") or "",
+            biz=payload.get("biz") or "",
+            capture_4metrics=bool(payload.get("capture_4metrics")),
+            capture_read=bool(payload.get("capture_read")),
+            save_formats=payload.get("save_formats") or [],
+            save_dir=payload.get("save_dir") or "",
+            max_comments=payload.get("max_comments"),
+            max_level1=payload.get("max_level1"),
+            max_level2=payload.get("max_level2") or 0)
+        emit(f"[文章列表识别循环] {'成功' if ok else '失败'} | {text}")
+        emit("等待后台异步任务完成...")
+        tasks_service.wait_bg_done()   # 正常结束前等异步任务全部完成
+        _send(pipe, "done", ok=_normal_end(ok, text), reason=text or "即刻采集流程结束")
+        return 0 if _normal_end(ok, text) else 1
+    except Exception as e:
+        _send(pipe, "log", msg=f"[异常] {e}")
+        _send(pipe, "done", ok=False, reason=str(e))
+        return 1
+
+
 def run_collect(payload: dict, pipe):
     """spawn target: 子进程入口. payload: dict; pipe: multiprocessing Pipe 子端
     子进程启动即预热 OCR 引擎(确保采集识别阶段直接用已就绪引擎, 不在流程中途卡首次加载)"""
@@ -212,6 +247,8 @@ def run_collect(payload: dict, pipe):
             pass
         if kind == "update":
             code = _do_update(pipe, payload)
+        elif kind == "instant":
+            code = _do_instant(pipe, payload)   # 即刻采集: 跳过窗口初始化/搜一搜, 直接列表循环
         else:
             code = _do_collect(pipe, payload)   # collect / 未知归采集
         _send(pipe, "log", msg=f"[进程] 采集子进程结束 code={code}")

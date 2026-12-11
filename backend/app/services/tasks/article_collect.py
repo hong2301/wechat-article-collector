@@ -638,9 +638,9 @@ def article_data_collect(collect_type=0, capture_4metrics=False, capture_read=Fa
         step("触发类型不确定, 无法采集")
         return _finish(logs, copy_seen, False, "触发类型不确定, 无法采集")
 
-    # 1) 获取复制链接(最多5次): 点18(3点菜单) -> 点27(复制链接) -> 读剪贴板3次
+    # 1) 获取复制链接(最多10次): 点18(3点菜单) -> 点27(复制链接) -> 读剪贴板3次
     #    (不依赖点位28/29: 不再截图OCR检测'复制'字样, 点18后直接点27再读剪贴板验证)
-    COPY_TRIES = 5          # 复制链接最大尝试次数(重复链接也计入失败重试)
+    COPY_TRIES = 10         # 复制链接最大尝试次数(重复链接也计入失败重试)
     p18 = _read_point(18)   # 文章右上角3点
     p27 = _read_point(27)   # 点击复制链接
     if not p18 or not p27:

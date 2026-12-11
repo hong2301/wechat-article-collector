@@ -8,7 +8,7 @@ import { Table, Button, Typography, Tag, Tooltip, Space, Input, Checkbox, messag
 import { DatePicker, Select } from "antd";
 import dayjs from "dayjs";
 import { useNav } from "./lib/nav";
-import { PlusOutlined, ImportOutlined, ReloadOutlined, DeleteOutlined, ScanOutlined, InboxOutlined, CalendarOutlined, ProfileOutlined, CopyOutlined, HolderOutlined, SearchOutlined, SwapOutlined, RobotOutlined, FolderOpenOutlined, FileExcelOutlined, UnorderedListOutlined, ExclamationCircleOutlined, QuestionCircleOutlined } from "@ant-design/icons";
+import { PlusOutlined, ImportOutlined, ReloadOutlined, DeleteOutlined, ScanOutlined, InboxOutlined, CalendarOutlined, ProfileOutlined, CopyOutlined, HolderOutlined, SearchOutlined, SwapOutlined, RobotOutlined, FolderOpenOutlined, FileExcelOutlined, UnorderedListOutlined, ExclamationCircleOutlined, QuestionCircleOutlined, ThunderboltOutlined } from "@ant-design/icons";
 import * as XLSX from "xlsx";
 import PointsDialog from "./components/PointsDialog";
 import PaginationBar, { calcPageSize } from "./components/PaginationBar";
@@ -23,6 +23,7 @@ import AiDialog from "./components/AiDialog";
 const API = API_BASE + "/api/accounts";
 const RESOLVE = API_BASE + "/api/resolve-name";
 const COLLECT = API_BASE + "/api/collect/start";
+const COLLECT_INSTANT = API_BASE + "/api/collect/instant";   // 即刻采集: 跳过窗口初始化/搜一搜, 直接跑当前文章列表
 // 采集触发类型枚举(可扩展)
 const COLLECT_TYPE = {
   ACCOUNT_CLICK: 1,   // 公众号列表点击采集
@@ -158,6 +159,7 @@ export default function Home() {
   const [queueIdx, setQueueIdx] = useState(0);      // 当前正在采集的队列下标
   const [collectDone, setCollectDone] = useState(false); // 全部采集完成(弹窗保留可关)
   const [collectStopped, setCollectStopped] = useState(false); // 已手动停止(按钮变关闭)
+  const [collectInstant, setCollectInstant] = useState(false); // 即刻采集(无确认阶段, 跳过窗口初始化/搜一搜)
   const collectRunRef = useRef(false);              // 是否采集中(队列运行中)
   const [speed, setSpeed] = useState(0);
   // 评论采集统计(仅采集情况卡, 前端读日志)
@@ -387,6 +389,7 @@ export default function Home() {
     const rows = tasks.filter((t) => selectedKeys.includes(t.id));
     if (rows.length === 0) return;
     // 加入采集队列(批量)
+    setCollectInstant(false);
     setQueue(rows);
     setQueueIdx(0);
     setCollectTask(rows[0]);
@@ -399,6 +402,7 @@ export default function Home() {
   }
   function collectRow(row: Task) {
     // 打开确认弹窗: 只加入一个采集任务
+    setCollectInstant(false);
     setQueue([row]);
     setQueueIdx(0);
     setCollectTask(row);
@@ -408,6 +412,23 @@ export default function Home() {
     setCollectComments(0); setCollectCommentSpeed(0);
     setCollectLogs([]);
     setCollectOpen(true);
+  }
+  // 即刻采集: 无确认阶段, 点击即开跑; 后端跳过窗口初始化/搜一搜查询,
+  // 直接从当前已就位的文章列表页进入 article_list_wait_stable 循环
+  function instantRow(row: Task) {
+    collectStoppedRef.current = false;
+    setCollectInstant(true);
+    setQueue([row]);
+    setQueueIdx(0);
+    setCollectTask(row);
+    setCollectStopped(false);
+    setCollectDone(false);
+    setCollectStarted(true);      // 直接进入进行中(无确认阶段)
+    setCollectCount(0);
+    setCollectComments(0); setCollectCommentSpeed(0);
+    setCollectLogs([]);
+    setCollectOpen(true);
+    runOne(0, true);
   }
   // 确认采集: 确认设置后按队列启动采集(每个任务完整走流程)
   function confirmCollect() {
@@ -419,7 +440,8 @@ export default function Home() {
   }
   // 采集队列第 idx 个: 拼接链接 -> POST 后端启动(完整采集流程) -> SSE 接收
   // 任务完成后自动执行下一个; 全部完成关闭弹窗
-  function runOne(idx: number) {
+  // instant=true: 即刻采集(不拼链接/不走窗口初始化, 直接跑当前文章列表)
+  function runOne(idx: number, instant = false) {
     if (collectStoppedRef.current) {                    // 主动停止后: 跳过剩余队列
       setQueueIdx(queue.length);
       setCollectDone(true);
@@ -438,18 +460,16 @@ export default function Home() {
       setSpeed(0);
       setCollectCount(0);
       setCollectComments(0); setCollectCommentSpeed(0);
-      setCollectLogs([`开始采集「${task.name || ""}」`]);
+      setCollectLogs([`${instant ? "即刻采集" : "开始采集"}「${task.name || ""}」`]);
     } else {
       setCollectLogs((p) => [...p, `--- 开始采集「${task.name || ""}」(${idx + 1}/${queue.length}) ---`].slice(-2000));
     }
 
     const controller = new AbortController();
     collectAbortRef.current = controller;
-    const payload = {
-      collect_type: COLLECT_TYPE.ACCOUNT_CLICK,   // 触发类型: 公众号点击采集
+    const common = {
       name: task.name || "",
       biz: task.biz || "",
-      link,
       date_start: dateRange ? dateRange[0].format("YYYY-MM-DD") : "",
       date_end: dateRange ? dateRange[1].format("YYYY-MM-DD") : "",
       capture_4metrics: capture4metrics,
@@ -459,13 +479,19 @@ export default function Home() {
       max_comments: captureComments ? maxComments : 0,
       max_level1: captureComments ? maxLevel1 : 0,
       max_level2: captureComments ? maxLevel2 : 0,
+    };
+    const payload = instant ? common : {
+      ...common,
+      collect_type: COLLECT_TYPE.ACCOUNT_CLICK,   // 触发类型: 公众号点击采集
+      link,
       capture_keyword: isZdy ? true : captureKeyword,   // 自定义公众号强制关键词模式
       keyword: keywordQuery.trim(),
     };
+    const url = instant ? COLLECT_INSTANT : COLLECT;
 
     (async () => {
       try {
-        const resp = await fetch(COLLECT, {
+        const resp = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
@@ -519,7 +545,7 @@ export default function Home() {
             setCollectDone(true);
             message.info("已停止采集");
           } else {
-            runOne(idx + 1);
+            runOne(idx + 1, instant);
           }
         }
       } catch (e: unknown) {
@@ -892,6 +918,11 @@ export default function Home() {
                           icon={si.points.length + si.scrolls.length > 0 ? <ExclamationCircleOutlined /> : <InboxOutlined />}
                           onClick={() => collectRow(row)}>采集</Button>
                       </Tooltip>
+                      <Tooltip
+                        title={(si.points.length + si.scrolls.length > 0 ? "点位/滚动设置有残缺，需补全后才能采集" : wxLogged === false ? "请先登录微信后再采集" : "跳过窗口初始化与搜一搜查询，直接从当前已就位的文章列表开始采集")}>
+                        <Button size="small" type="link" disabled={si.points.length + si.scrolls.length > 0 || wxLogged === false}
+                          icon={<ThunderboltOutlined />} onClick={() => instantRow(row)}>即刻采集</Button>
+                      </Tooltip>
                       <Button size="small" type="link" danger icon={<DeleteOutlined />} onClick={() => del(row)}>删除</Button>
                     </Space>
                   ),
@@ -958,7 +989,7 @@ export default function Home() {
       {/* 采集弹窗(通用组件 CollectDialog): SSE/队列/统计由上方逻辑维护 */}
       <CollectDialog
         open={collectOpen}
-        title={collectStarted ? `正在采集「${collectTask?.name || ""}」 (${queueIdx}/${queue.length})` : queue.length > 1 ? `确认采集设置 (共 ${queue.length} 个)` : "确认采集设置"}
+        title={collectStarted ? `${collectInstant ? "即刻采集" : "正在采集"}「${collectTask?.name || ""}」 (${queueIdx}/${queue.length})` : queue.length > 1 ? `确认采集设置 (共 ${queue.length} 个)` : "确认采集设置"}
         started={collectStarted}
         stopped={collectStopped || collectDone}
         confirmFields={[

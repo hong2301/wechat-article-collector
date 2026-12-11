@@ -170,6 +170,22 @@ class CollectStart(BaseModel):
     keyword: str = ""               # 要查询的关键词
 
 
+class CollectInstant(BaseModel):
+    """即刻采集: 跳过微信/采集器/搜一搜窗口初始化与搜一搜查询,
+    直接从当前已就位的文章列表页进入 article_list_wait_stable 循环"""
+    name: str = ""           # 公众号名称(仅日志/写表用)
+    biz: str = ""            # biz(写文章表归属)
+    date_start: str = ""     # 采集开始日期
+    date_end: str = ""       # 采集结束日期
+    capture_4metrics: bool = False  # 采集4指标
+    capture_read: bool = False       # 采集阅读数
+    save_formats: list[str] = []     # 保存格式: html/pdf/txt/md/word 多选(数组; 空=不保存)
+    save_dir: str = ""              # 保存HTML根目录(空=默认D:/article_data)
+    max_comments: int | None = None # 文章最大评论采集数(空=无限, 3个全0=不采评论)
+    max_level1: int | None = None   # 一级评论采集数(空=无限)
+    max_level2: int | None = 0      # 每级二级评论采集数(默认0=不采二级, null=无限)
+
+
 class UpdateStart(BaseModel):
     """单篇更新触发: 初始化窗口 -> 搜一搜查询文章链接 -> article_data_collect(collect_type=2)"""
     biz: str = ""            # 公众号 biz
@@ -272,6 +288,91 @@ def _collect_generate(payload: CollectStart):
             pass
     tasks_service.bind_tasks_echo(prev_hook)   # 任务结束恢复日志钩子
 
+
+
+def _sse_generate(payload, kind: str, title: str, banner: str):
+    """通用采集流程生成器(即刻采集使用; 采集/更新两旧流程暂未合并, 避免回归)
+    spawn 采集子进程 -> Pipe 读线程 -> 日志队列 -> SSE 流式返回
+    payload: pydantic 模型; kind: 子进程分派(collect/update/instant)
+    title: 启动日志标题; banner: 启动设置摘要
+    """
+    log_q = queue.Queue()
+    lock = threading.Lock()
+    finished = threading.Event()
+
+    def hook(msg):
+        try:
+            log_q.put(("log", msg))
+        except Exception:
+            pass
+
+    def start_proc():
+        # 互斥: 一键设置进行中则拒绝启动采集
+        if auto_setup_svc.locked():
+            log_q.put(("log", "一键设置进行中, 无法启动采集"))
+            log_q.put(("done", False, "一键设置进行中"))
+            return
+        ctx = _mp.get_context("spawn")
+        parent_conn, child_conn = ctx.Pipe()
+        d = payload.model_dump() if hasattr(payload, "model_dump") else dict(payload)
+        d["kind"] = kind
+        proc = ctx.Process(target=run_collect, args=(d, child_conn),
+                           name=f"collect-{kind}", daemon=True)
+        proc.start()
+        child_conn.close()
+        with _procs_lock:
+            _procs[kind] = proc
+        _task_begin()
+        threading.Thread(target=_pipe_reader,
+                         args=(proc, parent_conn, log_q, finished, kind), daemon=True).start()
+
+    prev_hook = tasks_service.bind_tasks_echo(hook)   # 子进程日志: sse handler -> 前端
+    tasks_service.clear_stop()
+    log.info(title)
+    log.info(banner)
+    yield _sse({"type": "task", "done": 0, "total": 1})
+    start_proc()
+
+    last_sent = time.monotonic()
+    try:
+        while not finished.is_set() or not log_q.empty():
+            try:
+                item = log_q.get(timeout=0.3)
+            except queue.Empty:
+                now = time.monotonic()
+                if now - last_sent >= 5:
+                    yield _sse({"type": "keepalive"})
+                    last_sent = now
+                continue
+            last_sent = time.monotonic()
+            with lock:
+                if item[0] == "log":
+                    yield _sse({"type": "log", "msg": item[1]})
+                elif item[0] == "done":
+                    yield _sse({"type": "done", "ok": item[1], "reason": item[2]})
+            if item[0] == "done":
+                break
+        while not log_q.empty():      # 队列残留日志
+            item = log_q.get_nowait()
+            if item[0] == "log":
+                yield _sse({"type": "log", "msg": item[1]})
+    finally:
+        # 客户端断开/采集器窗口关闭等任意结束: 请求 worker 停止 -> finally 解锁键鼠
+        try:
+            tasks_service.request_stop()
+        except Exception:
+            pass
+    tasks_service.bind_tasks_echo(prev_hook)   # 任务结束恢复日志钩子
+
+
+def _instant_generate(payload: CollectInstant):
+    """即刻采集流程: 不走窗口初始化/搜一搜查询, 直接在当前文章列表页跑列表采集循环"""
+    banner = (f"即刻采集: {payload.name or '(当前列表)'} | biz={payload.biz} | "
+              f"日期 {payload.date_start} ~ {payload.date_end} | "
+              f"4指标={'开' if payload.capture_4metrics else '关'} | "
+              f"阅读数={'开' if payload.capture_read else '关'} | "
+              f"保存格式={','.join(payload.save_formats) or '关'}")
+    yield from _sse_generate(payload, "instant", "即刻采集启动", banner)
 
 
 def _update_generate(payload: UpdateStart):
@@ -377,6 +478,30 @@ def collect_start(payload: CollectStart):
         finally:
             _do_stop()                     # 前端断开 -> 终止采集子进程(整体强停)
             _stop_esc_listener()           # 结束ESC监听
+            pc.show_taskbar()              # 流程结束(含强制终止)恢复任务栏
+    return StreamingResponse(
+        wrap(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/instant")
+def collect_instant(payload: CollectInstant):
+    """即刻采集: 跳过窗口初始化与搜一搜查询, 直接从当前已就位的文章列表开跑(SSE 返回日志)"""
+    log.info("[collect.instant] 公众号=%r 4指标=%s 阅读数=%s 保存格式=%s",
+             payload.name, payload.capture_4metrics, payload.capture_read, payload.save_formats)
+    pc.enable_dpi_awareness()
+    _start_esc_listener()
+    pc.hide_taskbar()
+    generator = _instant_generate(payload)
+
+    def wrap():
+        try:
+            yield from generator
+        finally:
+            _do_stop()                     # 前端断开 -> 终止采集子进程(整体强停)
+            _stop_esc_listener()
             pc.show_taskbar()              # 流程结束(含强制终止)恢复任务栏
     return StreamingResponse(
         wrap(),
